@@ -6,6 +6,7 @@ import json
 import logging
 import operator
 import time
+import uuid
 from datetime import datetime
 from functools import reduce
 from typing import Any, Literal
@@ -14,7 +15,7 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from frigate.api.auth import (
     allow_any_authenticated,
@@ -56,6 +57,8 @@ from frigate.genai.utils import (
 )
 from frigate.jobs.export import ExportQueueFullError, start_export_job
 from frigate.jobs.vlm_watch import (
+    MAX_WATCH_MINUTES,
+    VLMWatchJob,
     get_vlm_watch_job,
     start_vlm_watch_job,
     stop_vlm_watch_job,
@@ -87,7 +90,7 @@ class VLMMonitorRequest(BaseModel):
 
     camera: str
     condition: str
-    max_duration_minutes: int = 60
+    max_duration_minutes: int = Field(default=60, ge=1, le=MAX_WATCH_MINUTES)
     labels: list[str] = []
     zones: list[str] = []
 
@@ -305,7 +308,7 @@ async def _execute_search_objects_semantic(
     visual_distances: dict[str, float] = {}
     description_distances: dict[str, float] = {}
     try:
-        rows = context.search_thumbnail(semantic_query)
+        rows = await asyncio.to_thread(context.search_thumbnail, semantic_query)
         visual_distances = {row[0]: row[1] for row in rows}
     except Exception:
         logger.exception(
@@ -313,7 +316,7 @@ async def _execute_search_objects_semantic(
         )
 
     try:
-        rows = context.search_description(semantic_query)
+        rows = await asyncio.to_thread(context.search_description, semantic_query)
         description_distances = {row[0]: row[1] for row in rows}
     except Exception:
         logger.exception(
@@ -447,7 +450,7 @@ async def _execute_find_similar_objects(
 
     try:
         if similarity_mode in ("visual", "fused"):
-            rows = context.search_thumbnail(anchor)
+            rows = await asyncio.to_thread(context.search_thumbnail, anchor)
             visual_distances = {row[0]: row[1] for row in rows}
 
         if similarity_mode in ("semantic", "fused"):
@@ -456,7 +459,7 @@ async def _execute_find_similar_objects(
                 or anchor.sub_label
                 or anchor.label
             )
-            rows = context.search_description(query_text)
+            rows = await asyncio.to_thread(context.search_description, query_text)
             description_distances = {row[0]: row[1] for row in rows}
     except Exception:
         logger.exception("Similarity search failed")
@@ -999,7 +1002,7 @@ async def _execute_tool_internal(
     elif tool_name == "start_camera_watch":
         return await _execute_start_camera_watch(request, arguments)
     elif tool_name == "stop_camera_watch":
-        return _execute_stop_camera_watch()
+        return _execute_stop_camera_watch(request)
     elif tool_name == "get_profile_status":
         return _execute_get_profile_status(request)
     elif tool_name == "get_recap":
@@ -1029,11 +1032,16 @@ async def _execute_start_camera_watch(
     camera = arguments.get("camera", "").strip()
     condition = arguments.get("condition", "").strip()
     max_duration_minutes = int(arguments.get("max_duration_minutes", 60))
+    max_duration_minutes = max(1, min(MAX_WATCH_MINUTES, max_duration_minutes))
     labels = arguments.get("labels") or []
     zones = arguments.get("zones") or []
 
     if not camera or not condition:
         return {"error": "camera and condition are required."}
+
+    for value in (labels, zones):
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            return {"error": "labels and zones must be lists of strings."}
 
     config = request.app.frigate_config
     if camera not in config.cameras:
@@ -1060,6 +1068,7 @@ async def _execute_start_camera_watch(
             dispatcher=request.app.dispatcher,
             labels=labels,
             zones=zones,
+            username=request.headers.get("remote-user", ""),
         )
     except RuntimeError as e:
         logger.exception("Failed to start VLM watch job: %s", e)
@@ -1075,7 +1084,18 @@ async def _execute_start_camera_watch(
     }
 
 
-def _execute_stop_camera_watch() -> dict[str, Any]:
+def _can_cancel_watch_job(request: Request, job: VLMWatchJob) -> bool:
+    """Admins can cancel any watch job; other users only jobs they started."""
+    role = request.headers.get("remote-role", "viewer")
+    username = request.headers.get("remote-user", "")
+    return role == "admin" or username == job.username
+
+
+def _execute_stop_camera_watch(request: Request) -> dict[str, Any]:
+    job = get_vlm_watch_job()
+    if job is not None and not _can_cancel_watch_job(request, job):
+        return {"success": False, "message": "Not authorized to cancel this watch job."}
+
     cancelled = stop_vlm_watch_job()
     if cancelled:
         return {"success": True, "message": "Watch job cancelled."}
@@ -1259,6 +1279,14 @@ def _pending_tool_calls_from_tail(
     if tail.get("role") != "assistant" or not tail.get("tool_calls"):
         return None
     return parse_tool_calls_from_message(tail)
+
+
+def _with_server_ids(tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Give each model tool call a unique id.
+
+    Approvals are keyed by id, and some providers reuse ids across calls.
+    """
+    return [{**tc, "id": uuid.uuid4().hex[:9]} for tc in tool_calls]
 
 
 def _tool_calls_awaiting_approval(
@@ -1586,6 +1614,7 @@ async def chat_completion(
                                 return
                             requested = msg.get("tool_calls")
                             if requested:
+                                requested = _with_server_ids(requested)
                                 stream_iterations += 1
                                 conversation.append(
                                     build_assistant_message_for_conversation(
@@ -1671,13 +1700,15 @@ async def chat_completion(
                         status_code=500,
                     )
 
+                pending_tool_calls = response.get("tool_calls")
+                if pending_tool_calls:
+                    pending_tool_calls = _with_server_ids(pending_tool_calls)
                 conversation.append(
                     build_assistant_message_for_conversation(
-                        response.get("content"), response.get("tool_calls")
+                        response.get("content"), pending_tool_calls
                     )
                 )
 
-                pending_tool_calls = response.get("tool_calls")
                 if not pending_tool_calls:
                     logger.debug(
                         f"Chat completion finished with final answer (iterations: {tool_iterations})"
@@ -1908,11 +1939,7 @@ async def cancel_vlm_monitor(request: Request) -> JSONResponse:
             status_code=404,
         )
 
-    role = request.headers.get("remote-role", "viewer")
-    username = request.headers.get("remote-user", "")
-
-    # Admin can cancel any job; other users can only cancel jobs they started.
-    if role != "admin" and username != job.username:
+    if not _can_cancel_watch_job(request, job):
         return JSONResponse(
             content={
                 "success": False,

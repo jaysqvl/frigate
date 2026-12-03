@@ -60,13 +60,9 @@ ARG DEBIAN_FRONTEND
 RUN --mount=type=bind,source=docker/main/build_intel_media_driver.sh,target=/deps/build_intel_media_driver.sh \
     /deps/build_intel_media_driver.sh
 
-FROM --platform=${BUILDPLATFORM} golang:1.26.10-bookworm@sha256:5de7c99eb78ca5e515a4c340235d0955ec5964a5071c492c15503d7c267da473 AS go2rtc
+FROM wget AS go2rtc
 ARG TARGETARCH
-ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local
 RUN --mount=type=bind,source=docker/main/install_go2rtc.sh,target=/deps/install_go2rtc.sh \
-    --mount=type=bind,source=docker/main/go2rtc/2491-h264-fua.patch,target=/deps/2491-h264-fua.patch \
-    --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
     /deps/install_go2rtc.sh
 
 FROM wget AS tempio
@@ -248,6 +244,9 @@ ENV PYTHONWARNINGS="ignore:::numpy.core.getlimits"
 
 # Set HailoRT to disable logging
 ENV HAILORT_LOGGER_PATH=NONE
+
+# Disable ONNX Runtime's usage telemetry to Microsoft
+ENV ORT_DISABLE_TELEMETRY=1
 
 # TensorFlow C++ logging suppression (must be set before import)
 # TF_CPP_MIN_LOG_LEVEL: 0=all, 1=INFO+, 2=WARNING+, 3=ERROR+ (we use 3 for errors only)
