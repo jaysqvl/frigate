@@ -1,4 +1,5 @@
 # Device-free adapter and config tests. Images use upstream runtime requirements.
+aiohttp==3.14.*
 numpy==1.26.4
 opencv-python-headless==4.11.0.86
 pydantic==2.14.1
